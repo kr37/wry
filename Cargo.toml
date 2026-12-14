@@ -156,6 +156,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "NSURLResponse",
   "NSError",
   "NSURLError",
+  "NSNotification",
+  "NSOperation",
 ] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
@@ -176,6 +178,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "std",
   "objc2-core-foundation",
+  "block2",
   "NSApplication",
   "NSButton",
   "NSControl",

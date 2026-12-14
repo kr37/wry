@@ -3,19 +3,28 @@
 // SPDX-License-Identifier: MIT
 
 #[cfg(target_os = "macos")]
-use std::{cell::RefCell, ptr::null_mut, rc::Rc};
+use std::{
+  cell::{Cell, RefCell},
+  ptr::{NonNull, null},
+  rc::Rc,
+};
 
 use block2::Block;
 #[cfg(target_os = "macos")]
-use objc2::ClassType;
+use block2::RcBlock;
+#[cfg(target_os = "macos")]
+use objc2::{ClassType, runtime::ProtocolObject};
 use objc2::{
   DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::NSObject,
 };
 #[cfg(target_os = "macos")]
-use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel, NSWindowDelegate};
+use objc2_app_kit::{
+  NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSWindow,
+  NSWindowDelegate, NSWindowWillCloseNotification,
+};
 use objc2_foundation::{MainThreadMarker, NSObjectProtocol};
 #[cfg(target_os = "macos")]
-use objc2_foundation::{NSArray, NSURL};
+use objc2_foundation::{NSArray, NSNotification, NSNotificationCenter, NSOperationQueue, NSURL};
 
 #[cfg(target_os = "macos")]
 use objc2_web_kit::WKOpenPanelParameters;
@@ -43,6 +52,37 @@ unsafe impl Send for NewWindow {}
 impl Drop for NewWindow {
   fn drop(&mut self) {
     self.webview.removeFromSuperview();
+  }
+}
+
+/// Calls WebKit's open panel completion handler exactly once.
+///
+/// WebKit throws if the handler is released without being called, and ignores a second call. Every
+/// way the panel can end calls it once: a choice, Cancel, the window closing under the sheet, or,
+/// failing those, this being dropped.
+#[cfg(target_os = "macos")]
+struct OpenPanelAnswer {
+  handler: Cell<Option<RcBlock<dyn Fn(*const NSArray<NSURL>)>>>,
+  /// The window-close observer, removed once the answer is given.
+  closing: Cell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
+}
+
+#[cfg(target_os = "macos")]
+impl OpenPanelAnswer {
+  fn give(&self, urls: Option<&NSArray<NSURL>>) {
+    if let Some(observer) = self.closing.take() {
+      unsafe { NSNotificationCenter::defaultCenter().removeObserver(observer.as_ref()) };
+    }
+    if let Some(handler) = self.handler.take() {
+      handler.call((urls.map_or(null(), |u| u as *const NSArray<NSURL>),));
+    }
+  }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for OpenPanelAnswer {
+  fn drop(&mut self) {
+    self.give(None);
   }
 }
 
@@ -100,36 +140,83 @@ define_class!(
     #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
     fn run_file_upload_panel(
       &self,
-      _webview: &WryWebView,
+      webview: &WryWebView,
       open_panel_params: &WKOpenPanelParameters,
       _frame: &WKFrameInfo,
       handler: &block2::Block<dyn Fn(*const NSArray<NSURL>)>,
     ) {
-      unsafe {
-        if MainThreadMarker::new().is_some() {
-          // `+[NSOpenPanel openPanel]` returns nil when AppKit can't reach the
-          // panel's XPC service, e.g. after the app bundle was replaced on
-          // disk while running. Cancel the upload instead of panicking.
-          let open_panel: Option<Retained<NSOpenPanel>> =
-            msg_send![NSOpenPanel::class(), openPanel];
-          let Some(open_panel) = open_panel else {
-            (*handler).call((null_mut(),));
-            return;
-          };
-          open_panel.setCanChooseFiles(true);
-          let allow_multi = open_panel_params.allowsMultipleSelection();
-          open_panel.setAllowsMultipleSelection(allow_multi);
-          let allow_dir = open_panel_params.allowsDirectories();
-          open_panel.setCanChooseDirectories(allow_dir);
-          let ok: NSModalResponse = open_panel.runModal();
-          if ok == NSModalResponseOK {
-            let url = open_panel.URLs();
-            (*handler).call((Retained::as_ptr(&url),));
-          } else {
-            (*handler).call((null_mut(),));
-          }
-        }
+      let answer = Rc::new(OpenPanelAnswer {
+        handler: Cell::new(Some(handler.copy())),
+        closing: Cell::new(None),
+      });
+      if MainThreadMarker::new().is_none() {
+        answer.give(None);
+        return;
       }
+
+      // `+[NSOpenPanel openPanel]` returns nil when AppKit can't reach the
+      // panel's XPC service, e.g. after the app bundle was replaced on
+      // disk while running. Cancel the upload instead of panicking.
+      let open_panel: Option<Retained<NSOpenPanel>> =
+        unsafe { msg_send![NSOpenPanel::class(), openPanel] };
+      let Some(open_panel) = open_panel else {
+        answer.give(None);
+        return;
+      };
+      open_panel.setCanChooseFiles(true);
+      let allow_multi = unsafe { open_panel_params.allowsMultipleSelection() };
+      open_panel.setAllowsMultipleSelection(allow_multi);
+      let allow_dir = unsafe { open_panel_params.allowsDirectories() };
+      open_panel.setCanChooseDirectories(allow_dir);
+
+      // Show the panel as a sheet on the webview's window, as Safari does, and return at once.
+      // `runModal` would run an app-wide modal loop inside WebKit's callback until the panel
+      // closes.
+      let Some(window) = webview.window() else {
+        let response: NSModalResponse = open_panel.runModal();
+        answer.give(
+          (response == NSModalResponseOK)
+            .then(|| open_panel.URLs())
+            .as_deref(),
+        );
+        return;
+      };
+
+      // If the window closes while the sheet is open, cancel the upload and end the sheet.
+      let on_close = {
+        let answer = answer.clone();
+        let open_panel = open_panel.clone();
+        let window = window.clone();
+        RcBlock::new(move |_: NonNull<NSNotification>| {
+          // Giving the answer removes the observer, which may release this block while it runs.
+          let (answer, open_panel, window) = (answer.clone(), open_panel.clone(), window.clone());
+          answer.give(None);
+          let sheet: &NSWindow = &open_panel;
+          window.endSheet_returnCode(sheet, NSModalResponseCancel);
+        })
+      };
+      let observer = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+          Some(NSWindowWillCloseNotification),
+          Some(&window),
+          Some(&NSOperationQueue::mainQueue()),
+          &on_close,
+        )
+      };
+      answer.closing.set(Some(observer));
+
+      let on_done = {
+        let answer = answer.clone();
+        let open_panel = open_panel.clone();
+        RcBlock::new(move |response: NSModalResponse| {
+          if response == NSModalResponseOK {
+            answer.give(Some(&open_panel.URLs()));
+          } else {
+            answer.give(None);
+          }
+        })
+      };
+      open_panel.beginSheetModalForWindow_completionHandler(&window, &on_done);
     }
 
     // TODO: Remove in objc2 0.7.0, ref <https://github.com/madsmtm/objc2/issues/645>
